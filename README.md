@@ -61,6 +61,8 @@ Agency retainers quietly bleed margin when hours exceed monthly caps before an A
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Execution Flow
 
 ```text
