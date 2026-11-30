@@ -1,0 +1,14 @@
+{
+  "run_completed_at": "2026-11-20T16:00:19.105Z",
+  "dry_run": false,
+  "provider": "harvest",
+  "billing_period": "2026-11",
+  "deals_evaluated": 24,
+  "burn_distribution": {
+    "Healthy": 18,
+    "Warning_75_Plus": 4,
+    "Critical_90_Plus": 2
+  },
+  "alerts_triggered": 1,
+  "hubspot_records_updated": 11
+}

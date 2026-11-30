@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":warning: RETAINER BURN WARNING (>=75%) — zzz_TEST_Northstar_Growth_Retainer is at 77.9% (93.5h / 120h)",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":warning: *RETAINER BURN WARNING (>=75%)*\n*Retainer Deal:* zzz_TEST_Northstar_Growth_Retainer (`8001002003`)\n*Account Manager:* <@U00TESTAM01>\n*MTD Utilization:* `93.5h` / `120h` (*77.9%*)\n*Remaining Budget:* `26.5h` | *Projected EOM Burn:* `116.9%`\n*Billing Period:* `2026-11` (Source: `harvest`)"
+      }
+    }
+  ]
+}

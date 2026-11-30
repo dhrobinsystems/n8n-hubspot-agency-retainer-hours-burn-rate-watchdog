@@ -1,0 +1,13 @@
+{
+  "properties": {
+    "retainer_mtd_logged_hours": "93.5",
+    "retainer_mtd_remaining_hours": "26.5",
+    "retainer_mtd_burn_pct": "77.9",
+    "retainer_projected_eom_burn_pct": "116.9",
+    "retainer_burn_status": "Warning_75_Plus",
+    "retainer_last_alerted_tier": "Warning_75_Plus",
+    "retainer_last_alerted_period": "2026-11",
+    "retainer_last_synced_at": "2026-11-20T16:00:08.412Z",
+    "retainer_last_payload_hash": "d92e41b07c83a512"
+  }
+}
