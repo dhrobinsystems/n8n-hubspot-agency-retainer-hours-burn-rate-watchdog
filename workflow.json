@@ -1,0 +1,806 @@
+{
+  "name": "n8n-hubspot-agency-retainer-hours-burn-rate-watchdog",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Agency Retainer Hours Burn-Rate Watchdog\n\n**Purpose:** Syncs month-to-date logged hours from Harvest, Clockify, or Toggl against active HubSpot retainer deal budgets, updating HubSpot deal burn metrics and alerting Account Managers in Slack when burn crosses 75% and 90% thresholds.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (computes burn rates & logs audit payloads without mutating HubSpot or posting to Slack).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) for safe staging validation.\n- Deduplicates threshold alerts per billing period (`YYYY-MM`) via `retainer_last_alerted_tier` + SHA-256 state hash.\n- Respects API rate limits via batch iteration and cool-down intervals.",
+        "height": 290,
+        "width": 540,
+        "color": 4
+      },
+      "id": "sticky-watchdog-overview",
+      "name": "Sticky Note - Architecture & Safety Gates",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Multi-Tracker Adapter & Thresholds\n\nSupported `TIME_TRACKER_PROVIDER` values:\n- `harvest` (Harvest API v2 `/v2/time_entries`)\n- `clockify` (Clockify Reports API v1 `/v1/workspaces/{id}/reports/summary`)\n- `toggl` (Toggl Track Reports API v3 `/reports/api/v3/workspace/{id}/summary/time_entries`)\n\nBurn Thresholds:\n- **Warning:** `>= 75%` (`THRESHOLD_WARN_PCT`)\n- **Critical:** `>= 90%` (`THRESHOLD_CRIT_PCT`)",
+        "height": 290,
+        "width": 440,
+        "color": 6
+      },
+      "id": "sticky-provider-rules",
+      "name": "Sticky Note - Tracker Providers & Thresholds",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -780,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 */4 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "node-cron-trigger",
+      "name": "Weekday 4-Hour Burn Watchdog Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1340,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand Watchdog Run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1340,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"dry_run\": {{ $env.WATCHDOG_DRY_RUN !== 'false' }},\n  \"test_prefix\": \"{{ $env.WATCHDOG_TEST_PREFIX || '' }}\",\n  \"provider\": \"{{ ($env.TIME_TRACKER_PROVIDER || 'harvest').toLowerCase() }}\",\n  \"workspace_or_account_id\": \"{{ $env.TIME_TRACKER_WORKSPACE_ID || 'YOUR_TRACKER_WORKSPACE_ID' }}\",\n  \"batch_size\": {{ Number($env.WATCHDOG_BATCH_SIZE || 20) }},\n  \"batch_delay_ms\": {{ Number($env.WATCHDOG_BATCH_DELAY_MS || 1000) }},\n  \"thresholds\": {\n    \"warn_pct\": {{ Number($env.THRESHOLD_WARN_PCT || 75) }},\n    \"crit_pct\": {{ Number($env.THRESHOLD_CRIT_PCT || 90) }}\n  },\n  \"billable_only\": {{ $env.WATCHDOG_BILLABLE_ONLY !== 'false' }},\n  \"slack_channel\": \"{{ $env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME' }}\",\n  \"hubspot_properties\": {\n    \"budget_hours\": \"retainer_monthly_hours_budget\",\n    \"project_id\": \"retainer_tracker_project_id\",\n    \"logged_hours\": \"retainer_mtd_logged_hours\",\n    \"remaining_hours\": \"retainer_mtd_remaining_hours\",\n    \"burn_pct\": \"retainer_mtd_burn_pct\",\n    \"projected_eom_pct\": \"retainer_projected_eom_burn_pct\",\n    \"burn_status\": \"retainer_burn_status\",\n    \"last_alerted_tier\": \"retainer_last_alerted_tier\",\n    \"last_alerted_period\": \"retainer_last_alerted_period\",\n    \"last_synced_at\": \"retainer_last_synced_at\",\n    \"payload_hash\": \"retainer_last_payload_hash\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-load-config",
+      "name": "Load & Normalize Watchdog Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1080,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst allowedProviders = ['harvest', 'clockify', 'toggl'];\n\nif (!allowedProviders.includes(cfg.provider)) {\n  throw new Error(`Configuration Error: Unsupported TIME_TRACKER_PROVIDER '${cfg.provider}'. Allowed: ${allowedProviders.join(', ')}`);\n}\n\nif (cfg.thresholds.crit_pct <= cfg.thresholds.warn_pct) {\n  throw new Error(`Configuration Error: THRESHOLD_CRIT_PCT (${cfg.thresholds.crit_pct}) must be greater than THRESHOLD_WARN_PCT (${cfg.thresholds.warn_pct})`);\n}\n\nconst now = new Date();\nconst year = now.getUTCFullYear();\nconst month = String(now.getUTCMonth() + 1).padStart(2, '0');\nconst periodKey = `${year}-${month}`;\nconst monthStartIso = `${year}-${month}-01T00:00:00.000Z`;\nconst monthStartDate = `${year}-${month}-01`;\nconst lastDayOfMonth = new Date(Date.UTC(year, now.getUTCMonth() + 1, 0)).getUTCDate();\nconst monthEndDate = `${year}-${month}-${String(lastDayOfMonth).padStart(2, '0')}`;\nconst elapsedDays = Math.max(1, now.getUTCDate());\n\nreturn [{\n  json: {\n    ...cfg,\n    billing_period: {\n      period_key: periodKey,\n      month_start_iso: monthStartIso,\n      month_start_date: monthStartDate,\n      month_end_date: monthEndDate,\n      elapsed_days: elapsedDays,\n      total_days_in_month: lastDayOfMonth,\n      evaluated_at: now.toISOString()\n    }\n  }\n}];"
+      },
+      "id": "node-guardrail-window",
+      "name": "Guardrail - Validate Config & Billing Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -820,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"dealtype\",\n          \"operator\": \"EQ\",\n          \"value\": \"existingbusiness\"\n        },\n        {\n          \"propertyName\": \"hs_is_closed_won\",\n          \"operator\": \"EQ\",\n          \"value\": \"true\"\n        },\n        {\n          \"propertyName\": \"retainer_monthly_hours_budget\",\n          \"operator\": \"GT\",\n          \"value\": \"0\"\n        }{{ $json.test_prefix ? ',{\"propertyName\":\"dealname\",\"operator\":\"CONTAINS_TOKEN\",\"value\":\"' + $json.test_prefix + '*\"}' : '' }}\n      ]\n    }\n  ],\n  \"properties\": [\n    \"dealname\",\n    \"hubspot_owner_id\",\n    \"amount\",\n    \"retainer_monthly_hours_budget\",\n    \"retainer_tracker_project_id\",\n    \"retainer_mtd_logged_hours\",\n    \"retainer_mtd_burn_pct\",\n    \"retainer_burn_status\",\n    \"retainer_last_alerted_tier\",\n    \"retainer_last_alerted_period\",\n    \"retainer_last_payload_hash\",\n    \"retainer_account_manager_slack_id\"\n  ],\n  \"limit\": 100\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-fetch-retainer-deals",
+      "name": "HubSpot - Fetch Active Retainer Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -560,
+        220
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Guardrail - Validate Config & Billing Window').first().json;\nconst deals = $input.first().json.results || [];\n\nif (deals.length === 0) {\n  return [];\n}\n\nreturn deals\n  .filter(d => Number(d.properties?.retainer_monthly_hours_budget || 0) > 0 && (d.properties?.retainer_tracker_project_id || '').trim() !== '')\n  .map(deal => ({\n    json: {\n      deal_id: deal.id,\n      properties: deal.properties,\n      config: cfg\n    }\n  }));"
+      },
+      "id": "node-split-deals",
+      "name": "Filter & Split Mapped Retainer Deals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -320,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": "={{ $json.config.batch_size }}",
+        "options": {}
+      },
+      "id": "node-batch-deals",
+      "name": "Rate-Limit Batch Iterator",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        -80,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "prov-harvest",
+                    "leftValue": "={{ $json.config.provider }}",
+                    "rightValue": "harvest",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Harvest"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "prov-clockify",
+                    "leftValue": "={{ $json.config.provider }}",
+                    "rightValue": "clockify",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Clockify"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "prov-toggl",
+                    "leftValue": "={{ $json.config.provider }}",
+                    "rightValue": "toggl",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Toggl"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-route-provider",
+      "name": "Route Time-Tracker Provider Adapter",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        180,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.harvestapp.com/v2/time_entries",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "project_id",
+              "value": "={{ $json.properties.retainer_tracker_project_id }}"
+            },
+            {
+              "name": "from",
+              "value": "={{ $json.config.billing_period.month_start_date }}"
+            },
+            {
+              "name": "to",
+              "value": "={{ $json.config.billing_period.month_end_date }}"
+            },
+            {
+              "name": "per_page",
+              "value": "200"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Harvest-Account-Id",
+              "value": "={{ $json.config.workspace_or_account_id }}"
+            },
+            {
+              "name": "User-Agent",
+              "value": "dhRobinSystems-RetainerWatchdog/1.0"
+            }
+          ]
+        },
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-fetch-harvest",
+      "name": "Harvest - Fetch MTD Time Entries",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        40
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_HARVEST_CREDENTIAL_ID",
+          "name": "YOUR_HARVEST_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://reports.api.clockify.me/v1/workspaces/{{ $json.config.workspace_or_account_id }}/reports/summary",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"dateRangeStart\": \"{{ $json.config.billing_period.month_start_iso }}\",\n  \"dateRangeEnd\": \"{{ $json.config.billing_period.month_end_date }}T23:59:59.999Z\",\n  \"projects\": {\n    \"ids\": [\"{{ $json.properties.retainer_tracker_project_id }}\"],\n    \"contains\": \"CONTAINS\",\n    \"status\": \"ALL\"\n  },\n  \"billable\": {{ $json.config.billable_only }},\n  \"summaryFilter\": {\n    \"groups\": [\"PROJECT\"]\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-fetch-clockify",
+      "name": "Clockify - Fetch MTD Project Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        220
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CLOCKIFY_CREDENTIAL_ID",
+          "name": "YOUR_CLOCKIFY_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.track.toggl.com/reports/api/v3/workspace/{{ $json.config.workspace_or_account_id }}/summary/time_entries",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"start_date\": \"{{ $json.config.billing_period.month_start_date }}\",\n  \"end_date\": \"{{ $json.config.billing_period.month_end_date }}\",\n  \"project_ids\": [{{ Number($json.properties.retainer_tracker_project_id) }}],\n  \"billable\": {{ $json.config.billable_only }},\n  \"grouping\": \"projects\"\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-fetch-toggl",
+      "name": "Toggl - Fetch MTD Project Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        400
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "YOUR_TOGGL_CREDENTIAL_ID",
+          "name": "YOUR_TOGGL_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst batchDeals = $('Rate-Limit Batch Iterator').all();\nconst rawOutputs = $input.all();\n\nconst results = [];\n\nfor (let i = 0; i < batchDeals.length; i++) {\n  const dealCtx = batchDeals[i].json;\n  const props = dealCtx.properties;\n  const cfg = dealCtx.config;\n  const trackerPayload = rawOutputs[i]?.json || {};\n\n  let loggedHours = 0;\n  let entryCount = 0;\n\n  if (cfg.provider === 'harvest') {\n    const entries = Array.isArray(trackerPayload.time_entries) ? trackerPayload.time_entries : [];\n    const filtered = cfg.billable_only ? entries.filter(e => e.billable === true) : entries;\n    entryCount = filtered.length;\n    loggedHours = filtered.reduce((sum, e) => sum + Number(e.hours || 0), 0);\n  } else if (cfg.provider === 'clockify') {\n    const groups = Array.isArray(trackerPayload.groupOne) ? trackerPayload.groupOne : [];\n    const totalSeconds = groups.reduce((sum, g) => sum + Number(g.duration || 0), 0);\n    entryCount = groups.length;\n    loggedHours = totalSeconds / 3600;\n  } else if (cfg.provider === 'toggl') {\n    const groups = Array.isArray(trackerPayload.groups) ? trackerPayload.groups : [];\n    const totalSeconds = groups.reduce((sum, g) => {\n      const subTotal = Array.isArray(g.sub_groups) ? g.sub_groups.reduce((s, sg) => s + Number(sg.seconds || 0), 0) : Number(g.seconds || 0);\n      return sum + subTotal;\n    }, 0);\n    entryCount = groups.length;\n    loggedHours = totalSeconds / 3600;\n  }\n\n  loggedHours = Number(loggedHours.toFixed(2));\n  const budgetHours = Number(Number(props.retainer_monthly_hours_budget || 0).toFixed(2));\n  const remainingHours = Number((budgetHours - loggedHours).toFixed(2));\n  const burnPct = budgetHours > 0 ? Number(((loggedHours / budgetHours) * 100).toFixed(1)) : 0;\n\n  // Linear run-rate projection to end of month\n  const dailyVelocity = loggedHours / cfg.billing_period.elapsed_days;\n  const projectedEomHours = dailyVelocity * cfg.billing_period.total_days_in_month;\n  const projectedEomPct = budgetHours > 0 ? Number(((projectedEomHours / budgetHours) * 100).toFixed(1)) : 0;\n\n  // Determine Current Burn Tier\n  let burnStatus = 'Healthy';\n  let currentTierRank = 0;\n  if (burnPct >= cfg.thresholds.crit_pct) {\n    burnStatus = 'Critical_90_Plus';\n    currentTierRank = 2;\n  } else if (burnPct >= cfg.thresholds.warn_pct) {\n    burnStatus = 'Warning_75_Plus';\n    currentTierRank = 1;\n  }\n\n  const priorAlertedPeriod = props.retainer_last_alerted_period || '';\n  const priorAlertedTier = priorAlertedPeriod === cfg.billing_period.period_key ? (props.retainer_last_alerted_tier || 'None') : 'None';\n  const priorTierRank = priorAlertedTier === 'Critical_90_Plus' ? 2 : (priorAlertedTier === 'Warning_75_Plus' ? 1 : 0);\n\n  // Alert only when crossing upward into 75% or 90% for the first time in the current billing period\n  const shouldAlert = currentTierRank > 0 && currentTierRank > priorTierRank;\n  const nextAlertedTier = shouldAlert ? burnStatus : (priorAlertedPeriod === cfg.billing_period.period_key ? priorAlertedTier : 'None');\n\n  const deterministicState = JSON.stringify({\n    period: cfg.billing_period.period_key,\n    loggedHours,\n    remainingHours,\n    burnPct,\n    projectedEomPct,\n    burnStatus,\n    nextAlertedTier\n  });\n  const payloadHash = crypto.createHash('sha256').update(deterministicState).digest('hex').slice(0, 16);\n  const isChanged = payloadHash !== (props.retainer_last_payload_hash || '');\n\n  results.push({\n    json: {\n      deal_id: dealCtx.deal_id,\n      deal_name: props.dealname || 'Unnamed Retainer Deal',\n      owner_id: props.hubspot_owner_id || null,\n      am_slack_id: (props.retainer_account_manager_slack_id || '').trim(),\n      provider: cfg.provider,\n      tracker_project_id: props.retainer_tracker_project_id,\n      period_key: cfg.billing_period.period_key,\n      budget_hours: budgetHours,\n      logged_hours: loggedHours,\n      remaining_hours: remainingHours,\n      burn_pct: burnPct,\n      projected_eom_pct: projectedEomPct,\n      burn_status: burnStatus,\n      should_alert: shouldAlert,\n      next_alerted_tier: nextAlertedTier,\n      is_changed: isChanged,\n      payload_hash: payloadHash,\n      entries_sampled: entryCount,\n      evaluated_at: cfg.billing_period.evaluated_at,\n      dry_run: cfg.dry_run,\n      slack_channel: cfg.slack_channel,\n      hubspot_properties: cfg.hubspot_properties\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-normalize-compute",
+      "name": "Normalize Hours & Compute Burn Velocity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "gate-dry-run",
+              "leftValue": "={{ $json.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "gate-changed",
+              "leftValue": "={{ $json.is_changed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-safety-gate",
+      "name": "Safety Gate - Live Mode & State Changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/deals/{{ $json.deal_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"{{ $json.hubspot_properties.logged_hours }}\": \"{{ $json.logged_hours }}\",\n    \"{{ $json.hubspot_properties.remaining_hours }}\": \"{{ $json.remaining_hours }}\",\n    \"{{ $json.hubspot_properties.burn_pct }}\": \"{{ $json.burn_pct }}\",\n    \"{{ $json.hubspot_properties.projected_eom_pct }}\": \"{{ $json.projected_eom_pct }}\",\n    \"{{ $json.hubspot_properties.burn_status }}\": \"{{ $json.burn_status }}\",\n    \"{{ $json.hubspot_properties.last_alerted_tier }}\": \"{{ $json.next_alerted_tier }}\",\n    \"{{ $json.hubspot_properties.last_alerted_period }}\": \"{{ $json.period_key }}\",\n    \"{{ $json.hubspot_properties.last_synced_at }}\": \"{{ $json.evaluated_at }}\",\n    \"{{ $json.hubspot_properties.payload_hash }}\": \"{{ $json.payload_hash }}\"\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-update-hubspot-deal",
+      "name": "HubSpot - Write Retainer Burn Telemetry",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        120
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-threshold-crossed",
+              "leftValue": "={{ $('Normalize Hours & Compute Burn Velocity').item.json.should_alert }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-alert",
+      "name": "Filter - 75% or 90% Threshold Crossed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Normalize Hours & Compute Burn Velocity').item.json.slack_channel }}\",\n  \"text\": \"{{ $('Normalize Hours & Compute Burn Velocity').item.json.burn_status === 'Critical_90_Plus' ? ':rotating_light: CRITICAL RETAINER BURN (>=90%)' : ':warning: RETAINER BURN WARNING (>=75%)' }} — {{ $('Normalize Hours & Compute Burn Velocity').item.json.deal_name }} is at {{ $('Normalize Hours & Compute Burn Velocity').item.json.burn_pct }}% ({{ $('Normalize Hours & Compute Burn Velocity').item.json.logged_hours }}h / {{ $('Normalize Hours & Compute Burn Velocity').item.json.budget_hours }}h)\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"{{ $('Normalize Hours & Compute Burn Velocity').item.json.burn_status === 'Critical_90_Plus' ? ':rotating_light: *CRITICAL RETAINER BURN (>=90%)*' : ':warning: *RETAINER BURN WARNING (>=75%)*' }}\\n*Retainer Deal:* {{ $('Normalize Hours & Compute Burn Velocity').item.json.deal_name }} (`{{ $('Normalize Hours & Compute Burn Velocity').item.json.deal_id }}`)\\n*Account Manager:* {{ $('Normalize Hours & Compute Burn Velocity').item.json.am_slack_id ? '<@' + $('Normalize Hours & Compute Burn Velocity').item.json.am_slack_id + '>' : 'Unassigned' }}\\n*MTD Utilization:* `{{ $('Normalize Hours & Compute Burn Velocity').item.json.logged_hours }}h` / `{{ $('Normalize Hours & Compute Burn Velocity').item.json.budget_hours }}h` (*{{ $('Normalize Hours & Compute Burn Velocity').item.json.burn_pct }}%*)\\n*Remaining Budget:* `{{ $('Normalize Hours & Compute Burn Velocity').item.json.remaining_hours }}h` | *Projected EOM Burn:* `{{ $('Normalize Hours & Compute Burn Velocity').item.json.projected_eom_pct }}%`\\n*Billing Period:* `{{ $('Normalize Hours & Compute Burn Velocity').item.json.period_key }}` (Source: `{{ $('Normalize Hours & Compute Burn Velocity').item.json.provider }}`)\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-slack-burn-alert",
+      "name": "Slack - Alert Account Manager on Burn Threshold",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1800,
+        40
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{\n  json: {\n    status: item.dry_run ? 'SKIPPED_DRY_RUN' : 'SKIPPED_UNCHANGED_HASH',\n    deal_id: item.deal_id,\n    deal_name: item.deal_name,\n    period_key: item.period_key,\n    logged_hours: item.logged_hours,\n    budget_hours: item.budget_hours,\n    burn_pct: item.burn_pct,\n    projected_eom_pct: item.projected_eom_pct,\n    burn_status: item.burn_status,\n    would_trigger_alert: item.should_alert,\n    payload_hash: item.payload_hash,\n    evaluated_at: item.evaluated_at\n  }\n}];"
+      },
+      "id": "node-dry-run-audit",
+      "name": "Audit Log - Dry-Run / Unchanged Deal",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Guardrail - Validate Config & Billing Window').first().json.batch_delay_ms }}",
+        "unit": "milliseconds"
+      },
+      "id": "node-cooldown-wait",
+      "name": "Rate-Limit Cool-Down Delay",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2040,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const evaluated = $('Normalize Hours & Compute Burn Velocity').all().map(i => i.json);\nreturn [{\n  json: {\n    run_completed_at: new Date().toISOString(),\n    dry_run: evaluated[0]?.dry_run ?? true,\n    provider: evaluated[0]?.provider ?? 'unknown',\n    billing_period: evaluated[0]?.period_key ?? 'unknown',\n    deals_evaluated: evaluated.length,\n    burn_distribution: {\n      Healthy: evaluated.filter(d => d.burn_status === 'Healthy').length,\n      Warning_75_Plus: evaluated.filter(d => d.burn_status === 'Warning_75_Plus').length,\n      Critical_90_Plus: evaluated.filter(d => d.burn_status === 'Critical_90_Plus').length\n    },\n    alerts_triggered: evaluated.filter(d => d.should_alert).length,\n    hubspot_records_updated: evaluated.filter(d => !d.dry_run && d.is_changed).length\n  }\n}];"
+      },
+      "id": "node-run-summary",
+      "name": "Generate Watchdog Execution Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        180,
+        540
+      ]
+    }
+  ],
+  "connections": {
+    "Weekday 4-Hour Burn Watchdog Schedule": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Watchdog Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand Watchdog Run": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Watchdog Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Normalize Watchdog Config": {
+      "main": [
+        [
+          {
+            "node": "Guardrail - Validate Config & Billing Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail - Validate Config & Billing Window": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Fetch Active Retainer Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Fetch Active Retainer Deals": {
+      "main": [
+        [
+          {
+            "node": "Filter & Split Mapped Retainer Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Split Mapped Retainer Deals": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Batch Iterator": {
+      "main": [
+        [
+          {
+            "node": "Generate Watchdog Execution Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route Time-Tracker Provider Adapter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Time-Tracker Provider Adapter": {
+      "main": [
+        [
+          {
+            "node": "Harvest - Fetch MTD Time Entries",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clockify - Fetch MTD Project Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Toggl - Fetch MTD Project Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Harvest - Fetch MTD Time Entries": {
+      "main": [
+        [
+          {
+            "node": "Normalize Hours & Compute Burn Velocity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clockify - Fetch MTD Project Summary": {
+      "main": [
+        [
+          {
+            "node": "Normalize Hours & Compute Burn Velocity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Toggl - Fetch MTD Project Summary": {
+      "main": [
+        [
+          {
+            "node": "Normalize Hours & Compute Burn Velocity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Hours & Compute Burn Velocity": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Mode & State Changed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Mode & State Changed?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Write Retainer Burn Telemetry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Unchanged Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Write Retainer Burn Telemetry": {
+      "main": [
+        [
+          {
+            "node": "Filter - 75% or 90% Threshold Crossed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - 75% or 90% Threshold Crossed?": {
+      "main": [
+        [
+          {
+            "node": "Slack - Alert Account Manager on Burn Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - Alert Account Manager on Burn Threshold": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Log - Dry-Run / Unchanged Deal": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Cool-Down Delay": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "RevOps"
+    },
+    {
+      "name": "HubSpot"
+    },
+    {
+      "name": "Agency-Operations"
+    }
+  ]
+}
